@@ -1325,3 +1325,88 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
     hp.close_head_slice_workspace(runner)
     restored = SliceOrderCache(head._gr_slice_cache.directory)
     assert restored.lookup((0, 1, 1, 32768, 16384)) == 1
+
+
+def _track_csr_states(monkeypatch, backend):
+    enabled = []
+    select = type(backend).select_out_unchecked
+
+    def record(self, *args, **kwargs):
+        enabled.append(kwargs.get("state_buffers") is not None)
+        return select(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(backend), "select_out_unchecked", record)
+    return enabled
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_csr_next_states_follow_current_session_budget(monkeypatch):
+    # Startup capture uses two tokens. A real request can reuse the adapter
+    # while replacing its Beam state and changing the generation budget.
+    worker = admission_worker(enable_next_states=True)
+    enabled = _track_csr_states(monkeypatch, current_backend(worker.constraint_backend))
+    first = None
+    for steps in (2, 3, 2):
+        scheduled = dispatch(metadata(n=steps))
+        owner = get_stage_runner(worker, scheduled, hooks_type=CudaStageHooksV2)
+        if first is None:
+            first = owner
+        assert owner is first
+        owner.admit(scheduled)
+        owner.temperatures.fill_(1)
+        owner.prefixes.fill_(-1)
+        owner.logits = torch.zeros((1, 6), dtype=torch.float16, device=worker.device)
+        owner.sample().get_output()
+        done = torch.Event()
+        done.record()
+        owner.release(owner.binding, consumer_done=done)
+    assert enabled == [False, True, False]
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize(
+    ("versions", "expected"),
+    [
+        pytest.param(("A", "A", "A"), [True, True, True], id="unchanged"),
+        pytest.param(("A", "B", "B"), [True, False, False], id="reload-sid2"),
+        pytest.param(("A", "A", "B"), [True, True, False], id="reload-sid3"),
+        pytest.param(("A", "B", "A"), [True, False, False], id="rollback"),
+    ],
+)
+def test_csr_next_states_never_cross_table_publications(monkeypatch, versions, expected):
+    from tests.constraints.test_table import make_table
+    from vllm_gr.constraints.loader import _upload_cuda_backend
+
+    def load(_path):
+        backend, _ = _upload_cuda_backend(
+            make_table(), device=torch.device("cuda"), max_top_k=4, max_rows=4
+        )
+        backend.mark_ready()
+        return backend
+
+    owner = runtime()
+    tables = VersionedConstraintTable(owner.backend, loader=load)
+    owner.backend = tables
+    tables.reload("A", "A")
+    # Pin A across reloads so even a slow run rolls back to the original backend.
+    version_a, backend_a = tables.acquire()
+    enabled = _track_csr_states(monkeypatch, backend_a)
+    try:
+        for stage, version in enumerate(versions):
+            execution = owner.admit(dispatch(metadata(stage)))
+            if stage:
+                prepare_binding(owner, execution.entries[0])
+            if version != tables.version:
+                tables.reload(version, version)
+            if version == version_a:
+                # Restoring A cannot restore the edges SID 2 skipped under B.
+                assert tables.current is backend_a
+            owner.logits = torch.zeros((4 if stage else 1, 6), dtype=torch.float16, device="cuda")
+            output = owner.sample().get_output()
+    finally:
+        tables.release(version_a)
+    assert enabled == expected
+    terminal = getattr(output, GR_WORKER_RESULT_ATTR)["session-0"].terminal_result
+    assert terminal is not None and terminal.output is not None

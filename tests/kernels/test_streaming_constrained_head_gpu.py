@@ -740,3 +740,48 @@ def test_multi_trie_reload_warms_mixed_selectors_and_device_steps(
         assert _streaming_kernel_cache_sizes() == warmed
     finally:
         manager.close()
+
+
+@torch.inference_mode()
+def test_streamed_second_step_invalidates_csr_edges() -> None:
+    from tests.kernels.beam_stage_test_utils import (
+        dispatch,
+        metadata,
+        prepare_binding,
+        runtime,
+    )
+    from vllm_gr.constraints.loader import _upload_cuda_backend
+    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import _hidden_logits
+
+    vocab = 24576
+    owner = runtime(torch.bfloat16, gr_options={"head_slice": 8192})
+    backend, _ = _upload_cuda_backend(
+        _table_for_reload(8, vocab), device=torch.device("cuda"), max_top_k=4, max_rows=4
+    )
+    backend.vocab_slice = None
+    backend.mark_ready()
+    owner.backend = backend
+    _worker_model(owner.worker, _test_weight(vocab))
+    edges = owner.beam.workspace.topk_next_states
+    assert edges is not None
+    # A streamed SID 2 produces tokens but no edges. A full SID 3 must
+    # recover the legal row from the prefix, even under the same table.
+    edges.fill_(-1)
+    try:
+        for stage in range(3):
+            entry = owner.admit(dispatch(metadata(stage))).entries[0]
+            if stage:
+                prepare_binding(owner, entry)
+            hidden = torch.ones((4 if stage else 1, 1), device="cuda", dtype=torch.bfloat16)
+            if stage == 1:
+                owner.logits = _hidden_logits(owner, hidden)
+                assert owner.logits is None and owner.hidden is not None
+            else:
+                owner.hidden = None
+                owner.logits = owner.worker.model.compute_logits(hidden)
+            owner.sample().get_output()
+        assert (edges == -1).all()
+        assert (owner.counts[:4] == 1).all()
+        assert (owner.tokens[:4, 0] == vocab - 1).all()
+    finally:
+        backend.close()

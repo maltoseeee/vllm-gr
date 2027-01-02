@@ -4,6 +4,8 @@
 
 # mypy: disable-error-code="no-untyped-def,no-untyped-call"
 
+from itertools import combinations
+
 import pytest
 import torch
 
@@ -123,8 +125,13 @@ def _stage_tries(prefix1_degree=5, trie_count=2):
     from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
     from vllm_gr.constraints.json_compiler import compile_relations_json
 
-    small = [(a, b, 7) for a in (1, 2, 3) for b in (2, 3)]
-    large = [(a, b, c) for a in range(1, 10) for b in range(2, 2 + prefix1_degree) for c in (0, 1)]
+    # Each edge needs a distinct continuation within its Trie. Reading the
+    # wrong grouped slot must change SID 3 even when the root is correct.
+    small = [(a, b, 2 * a + b) for a in (1, 2, 3) for b in (2, 3)]
+    pairs = combinations(range(15), 2)
+    large = [
+        (a, b, c) for a in range(1, 10) for b in range(2, 2 + prefix1_degree) for c in next(pairs)
+    ]
     compiler = ConstraintTableArtifactCompiler(ToyTokenizer(), 16, tokenizer_digest=DIGEST)
     return compiler.compile_tries(
         [
@@ -188,3 +195,84 @@ def test_stage_warmup_covers_request_variants(
         torch.accelerator.synchronize()
     finally:
         backend.close()
+
+
+def test_csr_next_states_follow_grouped_beams_across_graph_replays():
+    from vllm_gr.constraints.backend import ConstraintMetadata
+    from vllm_gr.constraints.loader import _upload_cuda_backend
+
+    # Two roots share (a, b) but allow different third tokens. W != K,
+    # two children of the same parent survive, and the last lane is inactive.
+    batch, width, k = 2, 3, 4
+    rows = batch * width
+    backend, _ = _upload_cuda_backend(
+        _stage_tries(),
+        device=torch.device("cuda"),
+        max_top_k=k,
+        max_rows=rows,
+    )
+    backend.mark_ready()
+    logits = torch.arange(16, device="cuda", dtype=torch.bfloat16).repeat(rows, 1)
+    roots = torch.arange(batch, device="cuda", dtype=torch.int32).repeat_interleave(width)
+    prefixes = torch.zeros((rows, 3), device="cuda", dtype=torch.int32)
+    first = torch.tensor([1, 2, 3] * batch, device="cuda", dtype=torch.int32)
+    step = torch.ones(1, device="cuda", dtype=torch.int32)
+    edges = torch.empty((batch, width, k), device="cuda", dtype=torch.int32)
+    grouped = torch.empty((batch, width), device="cuda", dtype=torch.int32)
+    metadata = ConstraintMetadata(prefixes, torch.ones(rows, device="cuda"), 0, k, roots)
+
+    def outputs():
+        return {
+            "out_token_ids": torch.empty((rows, k), device="cuda", dtype=torch.int32),
+            "out_logprobs": torch.empty((rows, k), device="cuda"),
+            "out_valid_mask": torch.empty((rows, k), device="cuda", dtype=torch.bool),
+            "out_valid_counts": torch.empty(rows, device="cuda", dtype=torch.int32),
+        }
+
+    actual, reference = outputs(), outputs()
+
+    def compare():
+        for name, expected in reference.items():
+            torch.testing.assert_close(actual[name], expected, rtol=0, atol=0)
+
+    def cached():
+        backend.select_out_unchecked(
+            logits,
+            metadata,
+            **actual,
+            device_step=step,
+            specialize_steps=True,
+            state_buffers=(edges, grouped),
+        )
+
+    cached()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cached()
+    for indices in ([[1, 0, -1], [4, 7, 10]], [[4, 5, 8], [2, 3, 9]]):
+        step.fill_(1)
+        prefixes[:, 0] = first
+        edges.fill_(-9)
+        graph.replay()
+        ids = actual["out_token_ids"]
+        valid = actual["out_valid_mask"]
+        keys = (roots[:, None].long() * 16 + first[:, None]) * 16 + ids
+        expected = torch.searchsorted(backend.tables()[3], keys)
+        assert torch.equal(edges.view(rows, k), torch.where(valid, expected, -1))
+        backend.select_out_unchecked(logits, metadata, **reference, device_step=step)
+        compare()
+
+        grouped.copy_(torch.tensor(indices, device="cuda", dtype=torch.int32))
+        flat = grouped.flatten()
+        parents = roots * width + flat.clamp_min(0) // k
+        prefixes[:, 0] = torch.where(flat >= 0, first[parents], -1)
+        prefixes[:, 1] = ids[parents, flat.clamp_min(0) % k]
+        step.fill_(2)
+        backend.select_out_unchecked(logits, metadata, **reference, device_step=step)
+        # The state path must not recover the edge by searching the token prefix.
+        prefixes.fill_(-1)
+        graph.replay()
+        compare()
+        logits.neg_()
+    backend.close()

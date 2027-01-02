@@ -159,6 +159,7 @@ class CUDAConstraintBackend:
         out_prefill_payload: torch.Tensor | None = None,
         device_step: torch.Tensor | None = None,
         specialize_steps: bool = False,
+        state_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
         validate: bool = True,
         build_output: bool = True,
     ) -> ConstraintOutput | None:
@@ -241,6 +242,7 @@ class CUDAConstraintBackend:
             if not validate:
                 launch_kwargs["device_step"] = device_step
                 launch_kwargs["specialize_steps"] = specialize_steps
+                launch_kwargs["state_buffers"] = state_buffers
                 launch_kwargs["out_prefill_status"] = out_prefill_status
                 launch_kwargs["out_prefill_payload"] = out_prefill_payload
             launch_out(
@@ -387,6 +389,7 @@ class CUDAConstraintBackend:
         out_prefill_payload: torch.Tensor | None = None,
         device_step: torch.Tensor | None = None,
         specialize_steps: bool = False,
+        state_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """Write to a prevalidated persistent Worker workspace.
 
@@ -412,6 +415,7 @@ class CUDAConstraintBackend:
             out_prefill_payload=out_prefill_payload,
             device_step=device_step,
             specialize_steps=specialize_steps,
+            state_buffers=state_buffers,
             validate=False,
             build_output=False,
         )

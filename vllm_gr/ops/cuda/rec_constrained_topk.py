@@ -68,6 +68,9 @@ def _lookup_constraint_tokens(
     table_vocab_size,
     pair_count,
     first_count,
+    state_buffers,
+    state_width,
+    top_k,
     step,
     TRIE_COUNT: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -82,7 +85,20 @@ def _lookup_constraint_tokens(
         begin = tl.load(first_offsets + root).to(tl.int64)
         end = tl.load(first_offsets + root + 1).to(tl.int64)
         degree = end - begin
-    if step == 1:
+    if state_buffers is not None and step == 2 and state_width > 0:
+        # Grouped flat indices are request-local, even when multiple
+        # children survive from the same parent. Only step 1 writes
+        # next_states, so this gather cannot race with another CTA.
+        next_states, grouped = state_buffers
+        flat = tl.load(grouped + row)
+        stride = state_width * top_k
+        slot = (row // state_width) * stride + flat
+        found_pos = tl.load(next_states + slot, mask=(flat >= 0) & (flat < stride), other=-1)
+        found = (found_pos >= 0) & (found_pos < pair_count)
+        begin = tl.load(prefix2_offsets + found_pos, mask=found, other=0).to(tl.int64)
+        end = tl.load(prefix2_offsets + found_pos + 1, mask=found, other=0).to(tl.int64)
+        degree = end - begin
+    elif step == 1:
         first = tl.load(prefixes + row * prefix_stride).to(tl.int64)
         prefix_valid = (first >= 0) & (first < table_vocab_size)
         safe_first = tl.where(prefix_valid, first, 0)
@@ -204,6 +220,9 @@ def _stream_constraint_logits_kernel(
         table_vocab_size,
         pair_count,
         first_count,
+        None,
+        0,
+        0,
         step,
         TRIE_COUNT,
         BLOCK,
@@ -282,6 +301,8 @@ def _fused_topk_kernel(
     prefix_stride,
     temperature_count,
     top_k,
+    state_buffers,
+    state_width,
     WRITE_WIRE_LOGPROBS: tl.constexpr,
     PACK_PREFILL_RESULT: tl.constexpr,
     TRIE_COUNT: tl.constexpr,
@@ -311,6 +332,9 @@ def _fused_topk_kernel(
         table_vocab_size,
         pair_count,
         first_count,
+        state_buffers,
+        state_width,
+        top_k,
         step,
         TRIE_COUNT,
         BLOCK,
@@ -427,6 +451,14 @@ def _fused_topk_kernel(
             other=default_token,
         )
     elif step == 1:
+        if state_buffers is not None and state_width > 0:
+            # The same absolute edge indexes prefix1_values and the
+            # next level's row offsets across all roots in the artifact.
+            tl.store(
+                state_buffers[0] + row * top_k + offsets,
+                tl.where(valid_output, begin + selected_offsets, -1),
+                mask=output_mask,
+            )
         default_token = tl.load(prefix1_values, mask=prefix1_value_count > 0, other=0)
         selected_tokens = tl.load(
             prefix1_values + begin + selected_offsets,
@@ -690,6 +722,7 @@ def _validate_nonoverlapping_outputs(outputs: tuple[tuple[str, torch.Tensor], ..
         "prefix_stride",
         "temperature_count",
         "top_k",
+        "state_width",
     ]
 )
 def _stage_topk_kernel(
@@ -707,6 +740,8 @@ def _stage_topk_kernel(
     temperature_count,
     top_k,
     device_step,
+    state_buffers,
+    state_width,
     WRITE_WIRE_LOGPROBS: tl.constexpr,
     PACK_PREFILL_RESULT: tl.constexpr,
     TRIE_COUNT: tl.constexpr,
@@ -736,6 +771,8 @@ def _stage_topk_kernel(
             prefix_stride,
             temperature_count,
             top_k,
+            state_buffers=state_buffers,
+            state_width=state_width,
             WRITE_WIRE_LOGPROBS=WRITE_WIRE_LOGPROBS,
             PACK_PREFILL_RESULT=PACK_PREFILL_RESULT,
             TRIE_COUNT=TRIE_COUNT,
@@ -763,6 +800,8 @@ def _stage_topk_kernel(
             prefix_stride,
             temperature_count,
             top_k,
+            state_buffers=state_buffers,
+            state_width=state_width,
             WRITE_WIRE_LOGPROBS=WRITE_WIRE_LOGPROBS,
             PACK_PREFILL_RESULT=PACK_PREFILL_RESULT,
             TRIE_COUNT=TRIE_COUNT,
@@ -790,6 +829,8 @@ def _stage_topk_kernel(
             prefix_stride,
             temperature_count,
             top_k,
+            state_buffers=state_buffers,
+            state_width=state_width,
             WRITE_WIRE_LOGPROBS=WRITE_WIRE_LOGPROBS,
             PACK_PREFILL_RESULT=PACK_PREFILL_RESULT,
             TRIE_COUNT=TRIE_COUNT,
@@ -824,6 +865,7 @@ def _launch_rec_constrained_topk_cuda_out(
     out_prefill_payload: torch.Tensor | None = None,
     *,
     device_step: torch.Tensor | None = None,
+    state_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
     stage_blocks: tuple[int, ...] | None = None,
     rows: int,
     block: int,
@@ -876,6 +918,9 @@ def _launch_rec_constrained_topk_cuda_out(
             temperatures.numel(),
             top_k,
             device_step,
+            # Keep warmup and real requests on the same compiled signature.
+            state_buffers if state_buffers is not None else (out_token_ids, out_valid_counts),
+            state_buffers[1].shape[1] if state_buffers is not None else 0,
             WRITE_WIRE_LOGPROBS=out_wire_logprobs is not None,
             PACK_PREFILL_RESULT=out_prefill_status is not None and out_prefill_payload is not None,
             TRIE_COUNT=1 if first_token_offsets is None else first_token_offsets.numel() - 1,
@@ -921,6 +966,8 @@ def _launch_rec_constrained_topk_cuda_out(
         prefix_stride=flat_prefixes.shape[1],
         temperature_count=temperatures.numel(),
         top_k=top_k,
+        state_buffers=None,
+        state_width=0,
         WRITE_WIRE_LOGPROBS=out_wire_logprobs is not None,
         PACK_PREFILL_RESULT=(out_prefill_status is not None and out_prefill_payload is not None),
         TRIE_COUNT=1 if first_token_offsets is None else first_token_offsets.numel() - 1,
@@ -1146,6 +1193,7 @@ def _rec_constrained_topk_cuda_out_unchecked(
     device_step: torch.Tensor | None = None,
     specialize_steps: bool = False,
     *,
+    state_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
     trie_ids: torch.Tensor | None = None,
     first_token_offsets: torch.Tensor | None = None,
     max_first_degree: int = 0,
@@ -1193,6 +1241,7 @@ def _rec_constrained_topk_cuda_out_unchecked(
         out_prefill_status,
         out_prefill_payload,
         device_step=device_step,
+        state_buffers=state_buffers,
         stage_blocks=stage_blocks,
         rows=rows,
         block=block,

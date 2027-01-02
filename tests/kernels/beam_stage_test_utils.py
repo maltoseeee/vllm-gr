@@ -134,6 +134,7 @@ def runtime(
         max_decode_steps=5,
         device="cuda",
         logits_dtype=dtype,
+        enable_next_states=not unconstrained and n == 3,
     )
     runner = BeamSearchRunner(session, state, workspace)
     beam = BeamBatchSearchRunner(
@@ -192,6 +193,7 @@ def admission_worker(
     dtype: torch.dtype = torch.float16,
     *,
     max_rows: int = 4,
+    enable_next_states: bool = False,
 ) -> SimpleNamespace:
     device = torch.device("cuda", torch.accelerator.current_device_index())
     backend, _ = _upload_cuda_backend(make_table(), device=device, max_top_k=4, max_rows=max_rows)
@@ -203,6 +205,7 @@ def admission_worker(
         max_decode_steps=3,
         device=device,
         logits_dtype=dtype,
+        enable_next_states=enable_next_states,
     )
     layers = {
         f"layer.{i}": SimpleNamespace(

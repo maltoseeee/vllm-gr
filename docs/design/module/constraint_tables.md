@@ -69,6 +69,14 @@ normalization statistics. Unsupported projection dtypes, batch-invariant
 execution, dynamic widths and windows without workspace savings use the native
 projection and existing selector.
 
+For fixed-width, three-token Decode, the V2 selector can reuse the CSR edge
+chosen for the second token. Each candidate's absolute index in
+`prefix1_values` addresses a row in `prefix2_value_offsets`. The third step
+uses the grouped Beam indices to read the winning edges, including multiple
+children from the same parent. The optional workspace uses four bytes per
+candidate across the configured batch capacity. Dynamic widths, streamed
+selection and a table change during a request fall back to token prefixes.
+
 Sliced sampling runs outside native Forward CUDA Graphs. The CUDA runner
 borrows a single ModelRunner workspace, not one workspace per cached batch adapter.
 Smaller batches reuse the existing row capacity when the tile and candidate
