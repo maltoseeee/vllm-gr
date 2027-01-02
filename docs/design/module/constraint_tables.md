@@ -75,6 +75,12 @@ Smaller batches reuse the existing row capacity when the tile and candidate
 geometry fit the configured budget. A table replacement or a slice-width
 change may resize the workspace; model reload and shutdown release it.
 
+With `gr.constraint_table.allow_unstable_topk`, specialized Decode can
+skip sorting a parent whose entire CSR row is in the vocabulary window
+and fits in K. Beam ranks all candidates at the request level. Prefill
+keeps ranked slots because dynamic Beam initialization can take a prefix
+of that row. See [tie handling](../../configuration/constraint_tables.md#tie-handling).
+
 Sampling reads the current concrete table and sizes candidate storage for it.
 Catalog counts are not Triton specialization keys. A compatible replacement
 prewarms the sliced kernels using temporary single-row scratch before

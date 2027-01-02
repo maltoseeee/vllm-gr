@@ -49,6 +49,7 @@ class CUDAConstraintBackend:
     """Dispatch full-window normalized Top-K over GPU-resident canonical tables."""
 
     __slots__ = (
+        "_allow_unstable_topk",
         "_first_token_ids",
         "_first_token_offsets",
         "_max_first_degree",
@@ -75,6 +76,7 @@ class CUDAConstraintBackend:
         vocab_slice: tuple[int, int] | None = None,
         first_token_offsets: torch.Tensor | None = None,
         max_first_degree: int = 0,
+        allow_unstable_topk: bool = False,
     ) -> None:
         validate_cuda_sort_capacity(
             max_first_degree
@@ -86,6 +88,7 @@ class CUDAConstraintBackend:
         self._first_token_ids: torch.Tensor | None = first_token_ids
         self._first_token_offsets = first_token_offsets
         self._max_first_degree = max_first_degree
+        self._allow_unstable_topk = allow_unstable_topk
         if info.table_metadata.trie_count > 1 and first_token_offsets is None:
             raise ValueError("multi-trie CUDA tables require first_token_offsets")
         self._prefix1_offsets: torch.Tensor | None = prefix1_offsets
@@ -243,6 +246,8 @@ class CUDAConstraintBackend:
                 launch_kwargs["specialize_steps"] = specialize_steps
                 launch_kwargs["out_prefill_status"] = out_prefill_status
                 launch_kwargs["out_prefill_payload"] = out_prefill_payload
+                if self._allow_unstable_topk and specialize_steps:
+                    launch_kwargs["defer_decode_sort"] = True
             launch_out(
                 *op_args,
                 token_ids,
@@ -394,6 +399,10 @@ class CUDAConstraintBackend:
         device, dtype, table, shape, and capacity invariants.  Keeping only the
         backend state check here avoids repeating the complete public input
         validation between LM-Head and the CUDA TopK launch.
+
+        With allow_unstable_topk, specialized Decode rows can be unordered.
+        The Beam worker ranks all valid candidates by cumulative score.
+        Prefill and checked calls always produce score-ordered candidates.
         """
 
         if self._state is not _BackendState.READY:

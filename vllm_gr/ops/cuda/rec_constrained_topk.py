@@ -289,6 +289,7 @@ def _fused_topk_kernel(
     device_step,
     DEVICE_STEP: tl.constexpr,
     PRECOMPUTED: tl.constexpr,
+    DEFER_SORT: tl.constexpr,
     BLOCK: tl.constexpr,
     OUTPUT_BLOCK: tl.constexpr,
     WINDOW_BLOCK: tl.constexpr,
@@ -402,7 +403,11 @@ def _fused_topk_kernel(
     packed = (key64 << 32) | tie_key
     # Complement reverses signed-i64 order, retaining the exact score/tie key.
     # Select only the output bucket instead of sorting the entire candidate row.
-    if OUTPUT_BLOCK == 1:
+    if DEFER_SORT and OUTPUT_BLOCK > 1 and degree == tl.minimum(valid_degree, top_k):
+        # All edges fit and none are masked. Beam ranks the whole request,
+        # so keeping CSR order cannot drop a candidate from this parent.
+        sorted_pairs = tl.gather(packed, tl.arange(0, OUTPUT_BLOCK), axis=0)
+    elif OUTPUT_BLOCK == 1:
         sorted_pairs = tl.min(packed, axis=0).expand_dims(0)
     else:
         sorted_pairs = ~tl.topk(~packed, OUTPUT_BLOCK)
@@ -710,6 +715,7 @@ def _stage_topk_kernel(
     WRITE_WIRE_LOGPROBS: tl.constexpr,
     PACK_PREFILL_RESULT: tl.constexpr,
     TRIE_COUNT: tl.constexpr,
+    DEFER_DECODE_SORT: tl.constexpr,
     BLOCKS: tl.constexpr,
     OUTPUT_BLOCK: tl.constexpr,
     WINDOW_BLOCK: tl.constexpr,
@@ -740,6 +746,7 @@ def _stage_topk_kernel(
             PACK_PREFILL_RESULT=PACK_PREFILL_RESULT,
             TRIE_COUNT=TRIE_COUNT,
             step=0,
+            DEFER_SORT=False,
             device_step=None,
             DEVICE_STEP=False,
             PRECOMPUTED=False,
@@ -767,6 +774,7 @@ def _stage_topk_kernel(
             PACK_PREFILL_RESULT=PACK_PREFILL_RESULT,
             TRIE_COUNT=TRIE_COUNT,
             step=1,
+            DEFER_SORT=DEFER_DECODE_SORT,
             device_step=None,
             DEVICE_STEP=False,
             PRECOMPUTED=False,
@@ -794,6 +802,7 @@ def _stage_topk_kernel(
             PACK_PREFILL_RESULT=PACK_PREFILL_RESULT,
             TRIE_COUNT=TRIE_COUNT,
             step=2,
+            DEFER_SORT=DEFER_DECODE_SORT,
             device_step=None,
             DEVICE_STEP=False,
             PRECOMPUTED=False,
@@ -825,6 +834,7 @@ def _launch_rec_constrained_topk_cuda_out(
     *,
     device_step: torch.Tensor | None = None,
     stage_blocks: tuple[int, ...] | None = None,
+    defer_decode_sort: bool = False,
     rows: int,
     block: int,
     flat_prefixes: torch.Tensor,
@@ -879,6 +889,7 @@ def _launch_rec_constrained_topk_cuda_out(
             WRITE_WIRE_LOGPROBS=out_wire_logprobs is not None,
             PACK_PREFILL_RESULT=out_prefill_status is not None and out_prefill_payload is not None,
             TRIE_COUNT=1 if first_token_offsets is None else first_token_offsets.numel() - 1,
+            DEFER_DECODE_SORT=defer_decode_sort,
             BLOCKS=stage_blocks,
             OUTPUT_BLOCK=triton.next_power_of_2(top_k),
             WINDOW_BLOCK=CONSTRAINED_SLICE_ALIGNMENT,
@@ -928,6 +939,7 @@ def _launch_rec_constrained_topk_cuda_out(
         device_step=device_step,
         DEVICE_STEP=device_step is not None,
         PRECOMPUTED=candidate_logits is not None and denominator_stats is not None,
+        DEFER_SORT=False,
         BLOCK=block,
         OUTPUT_BLOCK=triton.next_power_of_2(top_k),
         WINDOW_BLOCK=CONSTRAINED_SLICE_ALIGNMENT,
@@ -1149,8 +1161,9 @@ def _rec_constrained_topk_cuda_out_unchecked(
     trie_ids: torch.Tensor | None = None,
     first_token_offsets: torch.Tensor | None = None,
     max_first_degree: int = 0,
+    defer_decode_sort: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Launch on startup-validated CUDA prefill tensors (Worker-internal)."""
+    """Launch on startup-validated CUDA tensors (Worker-internal)."""
 
     rows = int(logits.shape[0])
     first_count = (
@@ -1194,6 +1207,7 @@ def _rec_constrained_topk_cuda_out_unchecked(
         out_prefill_payload,
         device_step=device_step,
         stage_blocks=stage_blocks,
+        defer_decode_sort=defer_decode_sort,
         rows=rows,
         block=block,
         flat_prefixes=flat_prefixes,

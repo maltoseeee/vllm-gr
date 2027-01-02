@@ -77,6 +77,49 @@ def test_stage_capacities_and_graph_replay(dtype, k, case):
             torch.testing.assert_close(new, old, rtol=0, atol=0, equal_nan=True)
 
 
+@pytest.mark.parametrize("step", [0, 1, 2])
+@pytest.mark.parametrize("degree,offset", [(7, 0), (8, 0), (9, 0), (8, 2)])
+def test_deferred_sort_requires_a_complete_decode_row(step, degree, offset):
+    rows, vocab, k = 2, 256, 8
+    logits, prefixes, *tables, temps = _wide_window_inputs(torch.bfloat16, rows, vocab, degree)
+    logits[0].zero_()
+    logits[1] = torch.arange(vocab, device="cuda")
+
+    def run(defer):
+        return select(
+            logits[:, offset:],
+            prefixes,
+            *tables,
+            temps,
+            0,
+            k,
+            degree,
+            degree,
+            torch.empty((rows, k), device="cuda", dtype=torch.int32),
+            torch.empty((rows, k), device="cuda"),
+            torch.empty((rows, k), device="cuda", dtype=torch.bool),
+            torch.empty(rows, device="cuda", dtype=torch.int32),
+            vocab_offset=offset,
+            table_vocab_size=vocab,
+            out_wire_logprobs=None,
+            device_step=torch.tensor([step], dtype=torch.int32, device="cuda"),
+            specialize_steps=True,
+            defer_decode_sort=defer,
+        )
+
+    tokens, scores, valid, counts = run(True)
+    ordered, reference, mask, sizes = run(False)
+    assert torch.equal(valid, mask) and torch.equal(counts, sizes)
+    if step and not offset and degree <= k:
+        # Distinct scores reverse the CSR row. Flat scores keep the tie order.
+        assert torch.equal(tokens[0], ordered[0])
+        assert torch.equal(tokens[1, :degree], ordered[1, :degree].flip(0))
+        assert torch.equal(scores[0], reference[0])
+        assert torch.equal(scores[1, :degree], reference[1, :degree].flip(0))
+    else:
+        assert torch.equal(tokens, ordered) and torch.equal(scores, reference)
+
+
 def test_stage_specialization_preserves_multi_trie_roots():
     from vllm_gr.constraints.backend import ConstraintMetadata
     from vllm_gr.constraints.loader import _upload_cuda_backend

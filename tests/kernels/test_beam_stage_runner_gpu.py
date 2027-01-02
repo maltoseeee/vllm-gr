@@ -270,6 +270,77 @@ def test_continuous_dispatch_snapshots_and_resource_isolation(dtype, n):
         assert pool.unshared_value[1:].eq(456).all()
 
 
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("radix", [False, True])
+def test_deferred_decode_sort_preserves_ranked_beam_results(radix):
+    def run(defer):
+        owner = runtime(allow_unstable_topk=defer, enable_radix_topk=radix)
+        rows = []
+        for stage in range(3):
+            execution = owner.admit(dispatch(metadata(stage)))
+            if stage:
+                prepare_binding(owner, execution.entries[0])
+            # Larger IDs win within a CSR row. Distinct positional weights
+            # also prevent ties between paths after summing parent scores.
+            logits = torch.arange(6, device="cuda", dtype=torch.float16) / (8**stage)
+            n = 4 if stage else 1
+            owner.logits = logits.repeat(n, 1)
+            result = owner.sample().get_output()
+            rows.append(owner.tokens[:n][owner.valid[:n]].tolist())
+        terminal = getattr(result, GR_WORKER_RESULT_ATTR)["session-0"].terminal_result
+        sequences = terminal.output.items[0].sequences
+        return rows, [(seq.token_ids, seq.cumulative_logprob) for seq in sequences]
+
+    ordered, reference = run(False)
+    deferred, actual = run(True)
+    assert ordered[0] == deferred[0]
+    assert ordered[1] != deferred[1] and ordered[2] != deferred[2]
+    assert actual == reference
+    assert len(actual) > 1
+    assert all(a[1] > b[1] for a, b in zip(actual, actual[1:]))
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("radix", [False, True])
+def test_deferred_decode_sort_at_rounded_beam_cutoff(radix):
+    """Reproduce a different fourth beam when FP32 normalization creates a tie."""
+
+    def run(defer, delta):
+        owner = runtime(allow_unstable_topk=defer, enable_radix_topk=radix)
+        for stage in range(3):
+            execution = owner.admit(dispatch(metadata(stage)))
+            if stage:
+                prepare_binding(owner, execution.entries[0])
+            logits = torch.zeros((4 if stage else 1, 6), device="cuda", dtype=torch.float16)
+            if stage == 1:
+                # Parent (1, 2) ranks last. Only one of its two children fits.
+                logits[:, 4] = 1
+                logits[:, 5] = 2
+            if stage == 2:
+                # Token 5 is illegal here but dominates the full-window denominator.
+                logits[:, 5] = 4096
+                logits[:, 1] = delta
+            owner.logits = logits
+            result = owner.sample().get_output()
+        terminal = getattr(result, GR_WORKER_RESULT_ATTR)["session-0"].terminal_result
+        sequences = terminal.output.items[0].sequences
+        return [(tuple(seq.token_ids), seq.cumulative_logprob) for seq in sequences]
+
+    # Subtracting 4096 rounds both siblings' logprobs to the same FP32 value.
+    # The first slot wins. It holds token 1 in score order and 0 in CSR order.
+    ordered = run(False, 2**-14)
+    deferred = run(True, 2**-14)
+    assert len(ordered) == len(deferred) == 4
+    assert ordered[:-1] == deferred[:-1]
+    assert ordered[-1][1] == deferred[-1][1]
+    assert ordered[-1][0] == (1, 2, 1)
+    assert deferred[-1][0] == (1, 2, 0)
+    # The same setup with a gap that survives rounding must agree exactly.
+    assert run(False, 2**-10) == run(True, 2**-10)
+
+
 @pytest.mark.parametrize("candidate_width", [2, 3, 6, 8])
 def test_decode_stages_sample_k_candidates_per_row_when_k_differs_from_w(
     candidate_width, monkeypatch

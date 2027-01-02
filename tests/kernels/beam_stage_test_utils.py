@@ -110,6 +110,8 @@ def runtime(
     candidate_width=None,
     *,
     unconstrained=False,
+    allow_unstable_topk=False,
+    enable_radix_topk=False,
     gr_options=None,
     hooks_cls=CudaStageHooksV2,
 ):
@@ -133,6 +135,7 @@ def runtime(
         top_k=top_k,
         max_decode_steps=5,
         device="cuda",
+        enable_radix_topk=enable_radix_topk,
         logits_dtype=dtype,
     )
     runner = BeamSearchRunner(session, state, workspace)
@@ -141,7 +144,11 @@ def runtime(
         BeamBatchExecutionView.from_stage_metadata(metadata(n, candidate_width=candidate_width)),
     )
     backend, _ = _upload_cuda_backend(
-        make_table(), device=torch.device("cuda"), max_top_k=max(4, top_k), max_rows=4
+        make_table(),
+        device=torch.device("cuda"),
+        max_top_k=max(4, top_k),
+        max_rows=4,
+        allow_unstable_topk=allow_unstable_topk,
     )
     backend.mark_ready()
     worker = SimpleNamespace(
