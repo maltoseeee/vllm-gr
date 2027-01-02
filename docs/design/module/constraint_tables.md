@@ -57,6 +57,23 @@ this is documented intent rather than a tested invariant. The
 [CUDA backend](../../../vllm_gr/constraints/cuda_backend.py) implements
 selection.
 
+The full-window selector normally loads adjacent 2048-column tiles as separate rows
+and masks the tail. It reduces both rows together, then combines the FP32
+sums in the original order. When the root capacity is exactly 2048, all
+three stages keep the one-dimensional scan. In that case Triton can share
+the root ID load's vector layout with the scan, and pairing the tiles
+would change FP32 rounding. For a root capacity of 4096, the selector
+prefetches two tile pairs before ranking candidates. Wide tables prewarm both
+register limits when the configured capacity spans small and large launches.
+At a sort capacity of 4096 or more, K values from 2 through 32 share one
+compiled output capacity. K=1 keeps a separate reduction. The requested
+K still controls the cutoff, row stride and output size.
+
+For wide FP32 rows the selector refines a radix cutoff only when the valid
+candidates exceed K. When a boundary bin needs one more winner, a single
+reduction can resolve up to 16 remaining score bits and the CSR offset.
+For short rows the ordered path can rank just eight lanes.
+
 Fixed-width CUDA Decode can consume the existing vocabulary window in tiles
 via the shared `gr.head_slice`, `gr.head_slice_min_rows`, and
 `gr.head_slice_max_mb` settings. `0` disables tiling without disabling the

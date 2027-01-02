@@ -28,6 +28,7 @@ from vllm_gr.ops.cuda.rec_constrained_topk import (
     rec_constrained_topk_cuda,
     rec_constrained_topk_cuda_out,
     select_constrained_slices_cuda_out,
+    stage_topk_warmup_rows,
     validate_cuda_sort_capacity,
 )
 
@@ -304,23 +305,30 @@ class CUDAConstraintBackend:
 
     def warmup_stage_topk(self, dtype: torch.dtype) -> None:
         """Warm V2's device-step kernel for every supported candidate-capacity bucket."""
+        block = self.candidate_capacity(self.info.max_top_k)
+        for rows in stage_topk_warmup_rows(self.info.max_rows, block):
+            self._warmup_stage_topk_rows(dtype, rows)
+        torch.accelerator.synchronize(self.tables()[0].device)
+
+    def _warmup_stage_topk_rows(self, dtype: torch.dtype, rows: int) -> None:
         device = self.tables()[0].device
         vocab_size = (
             self.vocab_slice[1]
             if self.vocab_slice is not None
             else self.info.table_metadata.vocab_size
         )
-        logits = torch.zeros((1, vocab_size), dtype=dtype, device=device)
-        prefixes = torch.zeros((1, 3), dtype=torch.int32, device=device)
+        # The kernel only reads logits and does not specialize on row stride.
+        logits = torch.zeros((1, vocab_size), dtype=dtype, device=device).expand(rows, -1)
+        prefixes = torch.zeros((rows, 3), dtype=torch.int32, device=device)
         temperatures = torch.ones(1, dtype=torch.float32, device=device)
         step = torch.zeros(1, dtype=torch.int32, device=device)
-        trie_ids = torch.zeros(1, dtype=torch.int32, device=device)
+        trie_ids = torch.zeros(rows, dtype=torch.int32, device=device)
         max_top_k = self.info.max_top_k
-        token_ids = torch.empty((1, max_top_k), dtype=torch.int32, device=device)
-        logprobs = torch.empty((1, max_top_k), dtype=torch.float32, device=device)
-        valid_mask = torch.empty((1, max_top_k), dtype=torch.bool, device=device)
-        valid_counts = torch.empty(1, dtype=torch.int32, device=device)
-        # K itself, row counts and strides do not specialize the kernel. One K
+        token_ids = torch.empty((rows, max_top_k), dtype=torch.int32, device=device)
+        logprobs = torch.empty((rows, max_top_k), dtype=torch.float32, device=device)
+        valid_mask = torch.empty((rows, max_top_k), dtype=torch.bool, device=device)
+        valid_counts = torch.empty(rows, dtype=torch.int32, device=device)
+        # K itself and strides do not specialize the kernel. One K
         # per power-of-two output capacity covers all admitted request widths;
         # each launch compiles all three device-selected SID branches together.
         for power in range((max_top_k - 1).bit_length() + 1):
@@ -335,7 +343,6 @@ class CUDAConstraintBackend:
                 device_step=step,
                 specialize_steps=True,
             )
-        torch.accelerator.synchronize(device)
 
     def select(self, logits: torch.Tensor, metadata: ConstraintMetadata) -> ConstraintOutput:
         if self._state is not _BackendState.READY:
